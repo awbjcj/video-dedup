@@ -3,11 +3,11 @@
 ## Supported versions
 
 Video Dedup does not currently maintain parallel release branches. Security
-fixes are made on the latest master branch, currently the 1.5.x line.
+fixes are made on the latest master branch.
 
 | Version | Supported |
 | --- | --- |
-| Current master / 1.5.x | Yes |
+| Current master | Yes |
 | Earlier versions | No |
 
 ## Reporting a vulnerability
@@ -32,8 +32,9 @@ instead.
 Reports are particularly useful for issues involving:
 
 - path traversal or unintended file access;
-- accidental mutation outside an explicit apply action;
-- bypasses of the size and modification-time checks before applying a plan;
+- accidental changes outside an explicit apply or browser move action;
+- missing source or retained-copy checks before deletion;
+- audio uploads without consent or failures of the configured spending limits;
 - local review server request handling, preview transcoding, or exposure caused
   by binding the server beyond loopback; and
 - malformed report or plan data that can cause unsafe behavior.

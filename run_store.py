@@ -80,12 +80,18 @@ def list_plans(root: Path, page: int = 1, page_size: int = 25) -> dict:
             if path.resolve() != plan_path(root, path.parent.parent.name, path.stem):
                 continue
             plan = read_json(path)
+            created = plan['created_at']
+            updated = plan.get('updated_at', created)
+            decisions = plan.get('decisions', [])
+            roots = plan['review_context']['roots']
+            if (not isinstance(created, str) or not isinstance(updated, str)
+                    or not isinstance(decisions, list) or not isinstance(roots, list)
+                    or any(not isinstance(folder, str) for folder in roots)):
+                continue
             items.append({
                 'id': path.stem, 'runId': path.parent.parent.name,
-                'name': plan['name'], 'createdAt': plan['created_at'],
-                'updatedAt': plan.get('updated_at', plan['created_at']),
-                'decisionCount': len(plan.get('decisions', [])),
-                'roots': plan['review_context']['roots'],
+                'name': validate_name(plan['name']), 'createdAt': created,
+                'updatedAt': updated, 'decisionCount': len(decisions), 'roots': roots,
             })
         except (OSError, ValueError, KeyError, TypeError):
             continue

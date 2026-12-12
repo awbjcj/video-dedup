@@ -9,14 +9,15 @@ NO_BROWSER ?= 0
 
 NO_BROWSER_ARG := $(if $(filter 1 true yes,$(NO_BROWSER)),--no-browser,)
 
-.PHONY: help start doctor test ui-build ui-bundle ui-lint check
+.PHONY: help start doctor test test-browser ui-build ui-bundle ui-lint ui-test check
 
 help:
 	@echo "Video Dedup commands:"
 	@echo "  make start      Start browser review using the default report and plan"
 	@echo "  make doctor     Check Python, FFmpeg, and safe-write defaults"
 	@echo "  make test       Run the Python test suite"
-	@echo "  make check      Run Python tests plus frontend build and lint"
+	@echo "  make check      Run Python and UI tests, frontend build and lint"
+	@echo "  make test-browser  Test the shipped bundle with synthetic media"
 	@echo "  make ui-bundle  Rebuild the checked-in self-contained review UI"
 	@echo ""
 	@echo "Startup overrides:"
@@ -41,4 +42,10 @@ ui-bundle:
 ui-lint:
 	pnpm -C review-ui lint
 
-check: test ui-build ui-lint
+ui-test:
+	pnpm -C review-ui test:unit
+
+test-browser:
+	$(PYTHON) tests/browser_smoke.py
+
+check: test ui-test ui-build ui-lint

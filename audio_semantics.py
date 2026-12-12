@@ -33,7 +33,7 @@ from openai_credit_meter import CreditBudgetError, OpenAICreditMeter
 
 MODEL = "gpt-transcribe"
 ENDPOINT = "https://api.openai.com/v1/audio/transcriptions"
-# Official published duration tariff, verified 2026-11-21; USD 0.0045/minute.
+# Official published duration tariff, verified 2026-12-12 at USD 0.0045/minute.
 MICROS_PER_SECOND = 75
 SAMPLE_RATE = 16_000
 MAX_CLIP_SECONDS = 60

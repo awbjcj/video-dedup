@@ -225,6 +225,22 @@ class FingerprintTests(unittest.TestCase):
             self.assertEqual([path.name for path in depth_zero], ["root.mp4"])
             self.assertEqual({path.name for path in depth_one}, {"root.mp4", "one.mp4"})
 
+    def test_scan_does_not_reintroduce_quarantine_as_matching_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            quarantine = root / "video-dedup-quarantine-20260101-120000"
+            quarantine.mkdir()
+            (root / "keep.mp4").touch()
+            (quarantine / "duplicate.mp4").touch()
+            self.assertEqual(vd.discover_videos([raw], -1, {".mp4"}, False), [root / "keep.mp4"])
+            self.assertEqual(vd.discover_videos([str(quarantine)], -1, {".mp4"}, False),
+                             [quarantine / "duplicate.mp4"])
+
+    def test_scan_rejects_nonfinite_settings(self) -> None:
+        for option in ("--min-duration", "--sample-interval", "--min-segment"):
+            with self.subTest(option=option), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                vd.main(["scan", ".", option, "nan"])
+
     def test_browser_preview_mode_covers_mpeg_family_and_native_sources(self) -> None:
         self.assertTrue(vd.browser_can_play_source(Path("clip.mp4"), "h264"))
         self.assertTrue(vd.browser_can_play_source(Path("clip.webm"), "vp9"))
@@ -252,6 +268,17 @@ class FingerprintTests(unittest.TestCase):
 
         self.assertEqual(coverage, 100.0)
         self.assertEqual(sources, [1])
+
+    def test_coverage_index_reuses_matches_but_respects_each_keeper_selection(self) -> None:
+        files = {n: {"duration_seconds": 10} for n in range(5)}
+        relations = vd.CoverageIndex([
+            {"kind": "exact", "a_id": 0, "b_id": 1},
+            {"kind": "exact", "a_id": 1, "b_id": 2},
+            {"kind": "perceptual", "a_id": 3, "b_id": 0, "b_sample_ranges": [[0, 4]]},
+            {"kind": "perceptual", "a_id": 0, "b_id": 4, "a_sample_ranges": [[3, 7]]},
+        ])
+        for keepers, expected in [({2, 3}, (100, [2])), ({3}, (50, [3])), ({3, 4}, (80, [3, 4])), (set(), (0, []))]:
+            self.assertEqual(vd.covered_by(0, keepers, relations, files, 1), expected)
 
     def test_automatic_name_and_depth_strategies_choose_requested_file_first(self) -> None:
         root = Path("C:/videos")
@@ -921,6 +948,9 @@ class FingerprintTests(unittest.TestCase):
             destination_folder.mkdir()
             _, report = vd.load_json(str(report_path))
             files = {int(item["id"]): item for item in report["files"]}
+            stamp = paths[0].stat()
+            files[0].update(size_bytes=stamp.st_size, mtime_ns=stamp.st_mtime_ns)
+            vd.run_store.write_json(report_path, report)
             state = vd.WebReviewState(
                 report_path,
                 root / "plan.json",
@@ -1070,11 +1100,12 @@ class FingerprintTests(unittest.TestCase):
                 self.assertEqual(session_payload["summary"]["groupCount"], 3)
                 first_file = session_payload["groups"][0]["files"][0]
                 self.assertEqual(first_file["previewMode"], "transcoded")
-                self.assertEqual(first_file["videoUrl"], "/api/preview/0")
+                self.assertEqual(first_file["videoUrl"], "/api/preview/0?revision=" + session_payload["revision"])
 
                 connection.request("GET", "/api/video/0", headers={"Range": "bytes=1-4"})
                 video_response = connection.getresponse()
                 self.assertEqual(video_response.status, 206)
+                self.assertIn("no-store", video_response.getheader("Cache-Control"))
                 self.assertEqual(video_response.getheader("Content-Range"), "bytes 1-4/11")
                 self.assertEqual(video_response.read(), b"ideo")
 
@@ -1271,14 +1302,21 @@ class FingerprintTests(unittest.TestCase):
                 source = root / "duplicate.mp4"
                 source.write_bytes(b"video")
                 stat = source.stat()
+                keeper = root / "keeper.mp4"
+                keeper.write_bytes(b"video")
+                keeper_stat = keeper.stat()
                 plan = root / "plan.json"
                 plan.write_text(json.dumps({"actions": [
-                    {"path": str(path), "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+                    {"path": str(path), "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                     "kept_source_paths": [str(keeper)],
+                     "kept_source_stamps": {str(keeper): {"size_bytes": keeper_stat.st_size,
+                                                          "mtime_ns": keeper_stat.st_mtime_ns}}}
                     for path in (root / "missing.mp4", source)
                 ]}), encoding="utf-8")
                 arguments = ["--permanent", "--yes"] if permanent else ["--quarantine", str(root / "quarantine")]
                 self.assertEqual(vd.main(["apply", str(plan), *arguments]), 0)
                 self.assertFalse(source.exists())
+                self.assertTrue(keeper.exists())
                 result = json.loads((root / "plan.result.json").read_text(encoding="utf-8"))
                 self.assertEqual(len(result["applied"]), 1)
                 self.assertEqual(len(result["skipped"]), 1)

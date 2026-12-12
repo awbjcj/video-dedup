@@ -7,6 +7,10 @@ generated_at: 2026-11-04
 
 # Project: Video Dedup
 
+> Historical snapshot through [`2b715dc`](https://github.com/awbjcj/video-dedup/tree/2b715dc).
+> Tooling, line numbers, counts and attribution below refer to that revision.
+> For current setup and checks, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 A local tool for finding and reviewing duplicate or overlapping videos.
 
 ## Summary

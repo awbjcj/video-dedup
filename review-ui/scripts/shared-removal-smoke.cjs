@@ -3,7 +3,7 @@ const { spawn } = require('node:child_process')
 const { once } = require('node:events')
 const fs = require('node:fs')
 const path = require('node:path')
-const { chromium } = require('playwright')
+const launchBrowser = require('./launch-browser.cjs')
 
 const script = `
 import sys, threading
@@ -31,7 +31,7 @@ finally:
 `
 
 async function checkRemoval(browser, permanent) {
-  const server = spawn('python', ['-u', '-c', script], {
+  const server = spawn(process.env.VIDEO_DEDUP_TEST_PYTHON || 'python', ['-u', '-c', script], {
     cwd: path.resolve(__dirname, '../..'), stdio: ['pipe', 'pipe', 'inherit'],
   })
   const exited = once(server, 'exit')
@@ -45,6 +45,13 @@ async function checkRemoval(browser, permanent) {
     page.on('pageerror', error => errors.push(error.message))
     await page.goto(url)
     const before = await (await fetch(url + '/api/session')).json()
+    assert.ok(before.revision)
+    const sentRevisions = []
+    page.on('request', request => {
+      if (['/api/plan', '/api/apply-reviewed'].includes(new URL(request.url()).pathname)) {
+        sentRevisions.push(request.postDataJSON().revision)
+      }
+    })
     assert.deepEqual(before.groups.map(group => group.files.map(file => file.id)), [[0, 1, 2], [0, 1, 3], [4, 5]])
     const removed = before.groups[0].files.find(file => file.id === 0)
     await page.getByRole('checkbox', { name: 'Select set 1 for bulk actions', exact: true }).check()
@@ -89,6 +96,8 @@ async function checkRemoval(browser, permanent) {
     const response = await responsePromise
     assert.equal(response.status(), 200)
     const result = await response.json()
+    assert.deepEqual(sentRevisions, [before.revision, before.revision])
+    assert.notEqual(result.session.revision, before.revision)
     assert.equal(result.appliedFileCount, 1)
     assert.equal(result.failedFileCount, 0)
     assert.deepEqual(result.session.groups.map(group => group.files.map(file => file.id)), [[1, 3], [4, 5]])
@@ -113,7 +122,7 @@ async function checkRemoval(browser, permanent) {
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' })
+  const browser = await launchBrowser()
   try {
     await checkRemoval(browser, false)
     await checkRemoval(browser, true)

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const { once } = require('node:events')
-const { chromium } = require('playwright')
+const launchBrowser = require('./launch-browser.cjs')
 const path = require('node:path')
 const script = `
 import sys, threading, time
@@ -36,13 +36,13 @@ finally:
     fixture.doCleanups()
 `
 async function main() {
-  const server = spawn('python', ['-u', '-c', script], { cwd: path.resolve(__dirname, '../..'), stdio: ['pipe', 'pipe', 'inherit'] })
+  const server = spawn(process.env.VIDEO_DEDUP_TEST_PYTHON || 'python', ['-u', '-c', script], { cwd: path.resolve(__dirname, '../..'), stdio: ['pipe', 'pipe', 'inherit'] })
   let url
   let browser
   try {
     const [data] = await once(server.stdout, 'data')
     url = `http://127.0.0.1:${String(data).trim()}`
-    browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' })
+    browser = await launchBrowser()
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
     const errors = []
     page.on('pageerror', error => errors.push(error.message))

@@ -1,5 +1,7 @@
 import argparse
+import contextlib
 import http.client
+import io
 import json
 import tempfile
 import threading
@@ -25,10 +27,12 @@ class RunHistoryTests(unittest.TestCase):
             root = Path(raw)
             args = argparse.Namespace(report=str(root / 'report.json'), folders=[raw])
             def scanner(options):
-                run_store.write_json(Path(options.report), {'summary': {'scanned_files': 2}, 'settings': {'roots': [raw]}})
-                return 0
+                return {'summary': {'scanned_files': 2}, 'settings': {'roots': options.folders}}
             with mock.patch.object(vd, '_scan', side_effect=scanner):
-                vd.scan(args)
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    vd.scan(args)
+                self.assertEqual(json.loads(output.getvalue())['report'], str(root / 'report.json'))
                 first = run_store.read_json(root / 'report.json')
                 vd.scan(args)
             second = run_store.read_json(root / 'report.json')
@@ -41,6 +45,39 @@ class RunHistoryTests(unittest.TestCase):
             manifests = [run_store.read_json(p) for p in (root / 'runs').glob('*/run.json')]
             self.assertEqual(sorted(m['status'] for m in manifests), ['completed', 'completed', 'failed'])
             self.assertTrue(all(m['started_at'] and m['finished_at'] for m in manifests))
+
+    def test_outputs_cannot_replace_input_videos_or_the_report(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            state = self.state(root)
+            video = Path(state.files[0]['path'])
+            video.write_bytes(b'original video')
+            original = video.read_bytes()
+            cache = root / 'cache.sqlite3'
+            for report_path, cache_path in [(video, cache), (cache, video), (cache, cache)]:
+                with mock.patch.object(vd, 'FingerprintCache') as cache_class:
+                    code = vd.main(['scan', str(video), '--report', str(report_path), '--cache', str(cache_path)])
+                    self.assertNotEqual(code, 0)
+                    cache_class.assert_not_called()
+            for target in [video, state.report_path]:
+                for command in ['review', 'web-review']:
+                    flags = ['--strategy', 'delete-fully-covered'] if command == 'review' else ['--no-browser']
+                    with mock.patch.object(vd.http.server, 'ThreadingHTTPServer') as server:
+                        self.assertNotEqual(vd.main([command, str(state.report_path), '--plan', str(target), *flags]), 0)
+                        server.assert_not_called()
+            self.assertEqual(video.read_bytes(), original)
+            self.assertIn('files', run_store.read_json(state.report_path))
+
+    def test_malformed_snapshot_does_not_break_the_catalog(self):
+        with tempfile.TemporaryDirectory() as raw:
+            state = self.state(Path(raw))
+            state.save_plan([], 'Good')
+            directory = state.run_directory / 'plans'
+            plan = run_store.read_json(next(directory.glob('*.json')))
+            for index, patch in enumerate([{'created_at': None}, {'review_context': {'roots': 'oops'}},
+                                           {'name': 42}, {'decisions': {}}]):
+                run_store.write_json(directory / f'bad-{index}.json', {**plan, **patch})
+            self.assertEqual([item['name'] for item in run_store.list_plans(state.runs_root)['items']], ['Good'])
 
     def test_named_snapshots_rename_load_and_restart(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -87,6 +124,7 @@ class RunHistoryTests(unittest.TestCase):
     def test_http_catalog_load_rename_and_errors(self):
         with tempfile.TemporaryDirectory() as raw:
             state = self.state(Path(raw))
+            Path(state.files[0]['path']).write_bytes(b'original video')
             state.save_plan([], 'Initial')
             server = vd.http.server.ThreadingHTTPServer(('127.0.0.1', 0), vd.make_web_review_handler(state, b''))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -102,8 +140,16 @@ class RunHistoryTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(listing['total'], 1)
                 plan = listing['items'][0]
+                old_session = request('GET', '/api/session')[1]
                 self.assertEqual(request('POST', '/api/plans/rename', {**plan, 'name': 'Renamed'})[0], 200)
                 self.assertEqual(request('POST', '/api/plans/load', plan)[0], 200)
+                stale = {'revision': old_session['revision'], 'decisions': [{'groupId': 1, 'keeperIds': [1]}], 'fileId': 0}
+                for endpoint in ['plan', 'apply-reviewed', 'move-to-folder']:
+                    status, error = request('POST', '/api/' + endpoint, stale)
+                    self.assertEqual(status, 400)
+                    self.assertIn('reload', error['error'].lower())
+                self.assertTrue(Path(state.files[0]['path']).exists())
+                self.assertEqual(request('GET', old_session['groups'][0]['files'][0]['videoUrl'])[0], 409)
                 self.assertEqual(request('GET', '/api/plans?page=0')[0], 400)
                 self.assertEqual(request('POST', '/api/plans/load', {**plan, 'id': 'missing'})[0], 404)
                 self.assertEqual(request('POST', '/api/plans/load', {**plan, 'id': '../bad'})[0], 400)
@@ -118,6 +164,7 @@ class RunHistoryTests(unittest.TestCase):
             state = self.state(Path(raw))
             choices = [{'groupId': 1, 'keeperIds': [1], 'method': 'manual'}]
             state.minimum_coverage = 99
+            state.hash_distance = 0
             state.save_plan(choices, 'Restart me')
             entry = run_store.list_plans(state.runs_root)['items'][0]
             state.load_saved_plan(entry)
@@ -130,6 +177,7 @@ class RunHistoryTests(unittest.TestCase):
                 self.assertEqual(vd.main(['web-review', str(state.report_path), '--no-browser']), 0)
             self.assertEqual(captured['session']['initialDecisions'], choices)
             self.assertEqual(captured['session']['minimumCoverage'], 99)
+            self.assertEqual(captured['session']['settings']['hashDistance'], 0)
 
     def test_loading_another_run_restores_its_source_and_empty_decisions(self):
         with tempfile.TemporaryDirectory() as raw:

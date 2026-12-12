@@ -100,9 +100,8 @@ function App() {
         if (cancelled) return
         setSession(payload)
         dispatch({ type: 'hydrate', decisions: payload.initialDecisions })
-        const firstUnresolved = payload.groups.find(
-          (group) => !payload.initialDecisions.some((decision) => decision.groupId === group.id),
-        )
+        const reviewed = new Set(payload.initialDecisions.map((decision) => decision.groupId))
+        const firstUnresolved = payload.groups.find((group) => !reviewed.has(group.id))
         setActiveGroupId(firstUnresolved?.id ?? payload.groups[0]?.id ?? 1)
       })
       .catch((error: unknown) => {
@@ -210,18 +209,16 @@ function App() {
   const estimatedReclaim = [...selectedRemovalFiles.values()].reduce((sum, file) => sum + file.sizeBytes, 0)
   const actionableReviewedSetCount = useMemo(() => {
     if (!session) return 0
-    return [...review.decisions.values()].filter((decision) => {
-      const group = session.groups.find((item) => item.id === decision.groupId)
-      return (group?.fileCount ?? 0) > decision.keeperIds.length
-    }).length
-  }, [review.decisions, session])
+    return session.groups.filter((group) => review.decisions.has(group.id)
+      && group.files.some((file) => selectedRemovalFiles.has(file.id))).length
+  }, [review.decisions, selectedRemovalFiles, session])
 
   async function applyRecommendation(groupIds: number[], strategy: Strategy) {
-    if (!groupIds.length) return
+    if (!session || !groupIds.length) return
     setRecommending(true)
     try {
-      const recommendations = await fetchRecommendations(groupIds, strategy)
-      dispatch({ type: 'set-many', decisions: recommendations, groups: session?.groups ?? [] })
+      const recommendations = await fetchRecommendations(session.revision, groupIds, strategy)
+      dispatch({ type: 'set-many', decisions: recommendations, groups: session.groups })
       toast.success(`Updated ${recommendations.length} set${recommendations.length === 1 ? '' : 's'}`, {
         description: 'Review the selected keepers before saving the plan.',
       })
@@ -248,9 +245,10 @@ function App() {
   }
 
   async function confirmSave(name: string) {
+    if (!session) return
     setSaving(true)
     try {
-      const result = await savePlan([...review.decisions.values()], name)
+      const result = await savePlan(session.revision, [...review.decisions.values()], name)
       dispatch({ type: 'saved' })
       setSaveDialogOpen(false)
       toast.success(`Plan saved with ${result.actionCount} safe removal${result.actionCount === 1 ? '' : 's'}`, {
@@ -267,18 +265,19 @@ function App() {
   }
 
   async function confirmApplyReviewed(permanent: boolean, confirmation: string) {
+    if (!session) return
     setApplyingReviewed(true)
     try {
-      const result = await applyReviewed([...review.decisions.values()], permanent, confirmation)
+      const result = await applyReviewed(session.revision, [...review.decisions.values()], permanent, confirmation)
       setSession(result.session)
       dispatch({ type: 'hydrate', decisions: result.session.initialDecisions })
       setSelectedGroupIds(new Set())
       setFilter('unresolved')
       setActiveGroupId(result.session.groups[0]?.id ?? 1)
       setApplyDialogOpen(false)
-      if (result.failedFileCount) {
-        toast.warning(`Applied ${result.appliedSetCount} reviewed set${result.appliedSetCount === 1 ? '' : 's'} with refusals`, {
-          description: `${result.appliedFileCount} file${result.appliedFileCount === 1 ? '' : 's'} ${permanent ? 'deleted' : 'quarantined'}; ${result.failedSetCount} set${result.failedSetCount === 1 ? '' : 's'} remain in the plan.`,
+      if (result.failedFileCount || result.skippedFileCount) {
+        toast.warning('Some files could not be removed', {
+          description: `${result.appliedFileCount} ${permanent ? 'deleted' : 'quarantined'}, ${result.failedFileCount} refused, ${result.skippedFileCount} missing. Refused files remain in the plan.`,
           duration: 9000,
         })
       } else {
@@ -297,8 +296,9 @@ function App() {
   }
 
   async function revealVideo(file: VideoFile) {
+    if (!session) return
     try {
-      await openInFolder(file.id)
+      await openInFolder(session.revision, file.id)
       toast.success('Opened in file manager', { description: file.name })
     } catch (error) {
       toast.error('Could not open the file location', {
@@ -308,8 +308,9 @@ function App() {
   }
 
   async function moveVideo(file: VideoFile) {
+    if (!session) return
     try {
-      const result = await moveToFolder(file.id)
+      const result = await moveToFolder(session.revision, file.id)
       if (result.cancelled) return
       if (!result.moved) {
         toast.info('File is already in that folder', { description: file.name })
@@ -325,9 +326,10 @@ function App() {
   }
 
   async function applyReviewSettings(settings: Omit<DetectionSettings, 'rescanAvailable' | 'reportMinimumDuplicatePercent'>) {
+    if (!session) return
     setApplyingSettings(true)
     try {
-      const payload = await updateSettings(settings)
+      const payload = await updateSettings(session.revision, settings)
       setSession(payload)
       dispatch({ type: 'hydrate', decisions: payload.initialDecisions })
       setSelectedGroupIds(new Set())

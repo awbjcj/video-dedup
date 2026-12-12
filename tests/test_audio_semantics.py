@@ -2,7 +2,6 @@
 
 import concurrent.futures
 import http.client
-import io
 import json
 import os
 import shutil

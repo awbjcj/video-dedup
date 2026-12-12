@@ -2,14 +2,14 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
-const { chromium } = require('playwright')
+const launchBrowser = require('./launch-browser.cjs')
 
 async function main() {
-  const url = process.argv[2]
+  const [url, outputPath] = process.argv.slice(process.argv[2] === '--' ? 3 : 2)
   if (!url) throw new Error('Usage: node scripts/audio-review-smoke.cjs URL [SCREENSHOT_DIR]')
-  const output = process.argv[3] || '.tmp-audio-smoke'
+  const output = outputPath || '.tmp-audio-smoke'
   fs.mkdirSync(output, { recursive: true })
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROME_PATH })
+  const browser = await launchBrowser()
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1100 } })
     const problems = []

@@ -43,3 +43,14 @@ test('global synchronization can leave a reviewed set covered entirely by other 
   assert.deepEqual(decisions.get(2)?.keeperIds, [])
   assert.deepEqual([...removalFiles(groups, decisions).keys()].sort(), [10, 12])
 })
+
+test('bulk edits resolve shared files in edit order without touching unrelated decisions', () => {
+  const other = choice(3, [21])
+  const initial = new Map([[3, other]])
+  const edits = [choice(1, [11]), choice(2, [10, 12]), choice(1, [11])]
+  const result = updateDecisions(groups, initial, edits)
+  assert.deepEqual(result.get(1)?.keeperIds, [11])
+  assert.deepEqual(result.get(2)?.keeperIds, [12])
+  assert.equal(result.get(3), other)
+  assert.deepEqual(result, edits.reduce((map, edit) => updateDecisions(groups, map, [edit]), initial))
+})

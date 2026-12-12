@@ -74,7 +74,7 @@ apply.
 The cache improves repeated scans, but it is not a source of truth and is
 ignored by Git. Deleting it is safe; the next scan simply rebuilds it.
 
-## Review: decisions without mutation
+## Review decisions
 
 Both review commands turn report matches into connected duplicate sets. They
 calculate directional coverage: a short clip can be fully covered by a longer
@@ -118,14 +118,16 @@ the distinction between admission limits and provider billing.
 
 ## Apply: explicit, validated mutation
 
-Apply is the only command that changes media files. Before it acts on every
-planned file, it compares the current byte size and nanosecond modification time
-against the plan. A mismatch is refused.
+Both CLI and browser apply compare each source's byte size and nanosecond
+modification time against the plan and refuse changed files. Permanent deletion
+also checks every retained source used for coverage against its saved metadata.
+The source must be a regular file outside the removal list. Plans missing that
+metadata must be reviewed and saved again before permanent deletion.
 
 The default action is to move files into a newly created, timestamped quarantine
 directory beside the plan. The result is recorded in an adjacent result JSON
 file. Permanent deletion requires a permanent flag and an explicit DELETE
-confirmation unless the yes flag is supplied for automation.
+confirmation. The CLI's `--yes` flag skips the prompt but preserves file checks.
 
 This is a safety mechanism, not a backup strategy. Keep independent backups of
 media that cannot be replaced.
@@ -150,6 +152,16 @@ active queue and persisted working report, while the original scan history is
 preserved. The browser also supports permanent deletion with DELETE confirmation
 and checks the retained files that supply each removal's coverage.
 
+**Move** is a separate immediate action. After folder selection, the server
+checks the source again and refuses occupied destinations. It updates the
+working report and attempts rollback if recording the move fails.
+
+Each rebuild assigns a new revision to the session and preview URLs. The
+bundled client sends it with file and decision requests. The server checks
+the revision inside the operation lock before accepting changes. Audio review
+uses its own group key and upload consent. Direct media responses use
+`no-store` because another scan may reuse an ID for a different file.
+
 Some containers or codecs are not browser-native. For those, the local server
 uses FFmpeg to stream a fragmented MP4 preview as it is requested. This makes
 review more broadly compatible without rewriting the source video.
@@ -168,8 +180,9 @@ self-contained review-ui/bundle.html. Therefore:
 - UI contributors build, lint, and bundle the frontend with pnpm; and
 - every frontend source change must include the regenerated bundle.
 
-The browser smoke test exercises the bundled UI against a running local
-web-review instance, including responsive and accessibility checks.
+`pnpm -C review-ui bundle` uses Vite to inline the production scripts and styles.
+`python tests/browser_smoke.py` exercises the shipped page against temporary
+local servers, including responsive and accessibility checks.
 
 ## Compatibility and limits
 

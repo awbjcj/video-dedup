@@ -96,7 +96,7 @@ ledger controls this application's admissions, not unrelated traffic billed to
 the same OpenAI account. The provider's invoice remains authoritative.
 
 Audio review uses `gpt-transcribe` at the published $0.0045 per audio minute
-(verified 2026-11-21). The rate is centralized in `audio_semantics.py`; verify it
+(verified 2026-12-12). The rate is centralized in `audio_semantics.py`. Verify it
 before enabling the feature after a provider price change. See the official
 [model documentation](https://developers.openai.com/api/docs/models/gpt-transcribe)
 and [transcription API](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create).
@@ -204,7 +204,8 @@ The browser opens automatically and provides video previews, duplicate-range
 timelines, search and sorting, keeper checkboxes, bulk set selection, reusable
 recommendations, undo, review progress, and a save summary. Every video card can
 reveal the selected file in the system file manager or move it with a native
-folder browser; moved paths are saved back to the report. Select a striped
+folder browser. **Move** changes the source location immediately and updates
+the working report. Select a striped
 timeline segment to jump to the matching footage. Large sets are paged so only
 twelve video players are loaded at once. If the named plan already exists, its
 decisions are resumed.
@@ -213,8 +214,8 @@ Each set represents one coherent duplicated clip. If a compilation contains
 different clips that match different source videos, it appears in a separate
 set for each clip instead of merging those unrelated videos into one transitive
 set. Because that compilation can appear more than once, a removal is scheduled
-only when it is not kept in any set; coverage from keepers across its reviewed
-sets is combined and the file is listed only once in the plan.
+only when no reviewed set explicitly keeps it. Coverage from retained files
+is combined and each removal is listed only once in the plan.
 
 Use **Settings** in the review header to configure the minimum duplicated
 timeline, minimum video duration, deletion safety coverage, watermark/re-encode
@@ -224,7 +225,7 @@ the existing fingerprint cache is reused and no video file is modified.
 
 The server listens only on `127.0.0.1` by default. It can read only video IDs
 listed in the report. **Save plan** writes decisions without changing videos.
-**Apply reviewed** moves coverage-safe removals from reviewed sets into a
+By default, **Apply reviewed** moves coverage-safe removals from reviewed sets into a
 timestamped quarantine beside the plan. Successfully applied sets are removed
 from the active plan and review queue; refused sets remain available to retry.
 An unreviewed set does not block removal of a shared file selected in a reviewed
@@ -327,6 +328,12 @@ Permanent deletion is deliberately explicit:
 python .\video_dedup.py apply .\decisions.json --permanent
 ```
 
+Permanent deletion also checks the retained videos that supply coverage.
+If any is missing, changed, or also marked for removal, the affected action is
+refused. For a plan created before retained-file metadata was recorded,
+reopen the report, review the keepers, and save a new plan first. Older plans
+can still be used for quarantine. `--yes` skips the CLI prompt only.
+
 ## Understanding percentages
 
 Coverage is directional. If `clip-a.mp4` is one half of `compilation.mp4`, the
@@ -400,23 +407,27 @@ to stderr. The full scan report and decision plan use `schema_version: 1`.
 Before applying a plan, the tool verifies each file's byte size and nanosecond
 modification time. Changed files are refused. Quarantined filenames receive a
 numeric prefix to avoid collisions, and an adjacent `.result.json` records the
-outcome.
+outcome. Scanning a parent directory skips nested `video-dedup-quarantine-*`
+folders. You can still scan a quarantine folder by selecting it directly.
+Keep your report, plan, result and cache paths separate from source videos.
 
 ## Frontend development
 
 The checked-in `review-ui/bundle.html` is self-contained, so users do not need
-Node.js. To change the React 18 + TypeScript source or rebuild the bundle:
+Node.js. To change the React 18 and TypeScript source, run these checks from
+the project root with Node 24 and pnpm.
 
 ```powershell
-cd .\review-ui
-pnpm install
-pnpm build
-pnpm bundle
-pnpm lint
+pnpm -C review-ui install --frozen-lockfile
+pnpm -C review-ui lint
+pnpm -C review-ui test:unit
+pnpm -C review-ui bundle
+python tests/browser_smoke.py
 ```
 
-Run `pnpm test:browser -- http://127.0.0.1:8765/ .\.tmp-browser-output` while a
-`web-review` server is running to exercise the rendered bulk-review workflow.
+The bundle command runs the production build. Browser checks use temporary
+media and local servers with mocked audio. See the [UI guide](review-ui/README.md)
+for browser setup.
 
 ### Browser scan and removal controls
 
@@ -454,6 +465,13 @@ or **Load** to restore the saved decisions, report data, and filters together.
 Save unsaved decisions before loading another plan. Loading and renaming never
 apply removal actions. Older reports are copied into run history on their first
 browser save; existing `--plan` files still load on startup.
+
+For a report linked to a scan run, the default browser plan is that run's
+`review-plan.json`. A rescan, a plan load or a change to the review groups
+can reuse file and set numbers. Reload an older tab if the server rejects its
+revision. API clients should send the `revision` from `GET /api/session` when
+submitting decisions, updating settings or referring to file IDs. Older clients
+that omit it do not get the stale-tab check.
 
 The additive local API uses the existing review request header and error format:
 

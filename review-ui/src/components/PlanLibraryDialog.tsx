@@ -61,7 +61,7 @@ export function PlanLibraryDialog({ dirty, onClose, onLoad }: Props) {
           <div className="flex flex-col items-start justify-between gap-3 sm:flex-row">
             <div className="min-w-0 w-full flex-1">
               <h3 className="break-words font-semibold">{plan.name}</h3>
-              <p className="mt-1 text-sm text-slate-600">{new Date(plan.createdAt).toLocaleString()} · {plan.decisionCount} reviewed sets</p>
+              <p className="mt-1 text-sm text-slate-600">{new Date(plan.createdAt).toLocaleString()} · {plan.decisionCount} reviewed {plan.decisionCount === 1 ? 'set' : 'sets'}</p>
               <p className="mt-2 break-all text-xs text-slate-500">Run {plan.runId}</p>
               <p className="mt-1 break-all text-xs text-slate-500">{plan.roots.join(', ')}</p>
             </div>

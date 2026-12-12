@@ -178,6 +178,52 @@ class WebOperationTests(unittest.TestCase):
         self.assertEqual(result['failedFileCount'], 1)
         self.assertTrue(self.paths[0].exists())
 
+    def test_cli_permanent_rechecks_every_covering_file(self):
+        state = self.overlapping_state(exact_copy=False)
+        state.save_plan([{'groupId': 1, 'keeperIds': [2]}])
+        self.paths[3].write_bytes(b'changed-unreviewed-covering-file')
+        self.assertEqual(vd.main(['apply', str(state.plan_path), '--permanent', '--yes']), 2)
+        self.assertTrue(self.paths[0].exists())
+        result = json.loads((self.root / 'plan.result.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(result['failures']), 1)
+        self.assertIn('retained', result['failures'][0]['error'])
+
+    def test_cli_permanent_refuses_missing_keeper_even_after_report_replacement(self):
+        self.state.save_plan(self.decisions)
+        self.paths[1].unlink()
+        self.state.report_path.write_text('{}', encoding='utf-8')
+        self.assertEqual(vd.main(['apply', str(self.state.plan_path), '--permanent', '--yes']), 2)
+        self.assertTrue(self.paths[0].exists())
+
+    def test_cli_permanent_refuses_unverified_plan_but_quarantine_still_works(self):
+        plan = self.state.plan_path
+        plan.write_text(json.dumps({'actions': [self.state.files[0]]}), encoding='utf-8')
+        self.assertEqual(vd.main(['apply', str(plan), '--permanent', '--yes']), 2)
+        self.assertTrue(self.paths[0].exists())
+        self.assertEqual(vd.main(['apply', str(plan)]), 0)
+        self.assertFalse(self.paths[0].exists())
+
+    def test_review_filter_remaps_by_membership_and_drops_hidden_decisions(self):
+        self.state.source_files[0]['duration_seconds'] = 1
+        self.state.save_plan([{'groupId': 1, 'keeperIds': []}, {'groupId': 3, 'keeperIds': [5]}])
+        payload = self.state.update_settings({**self.settings, 'minimumDuration': 5})
+        self.assertEqual(self.state.groups, [[2, 3], [4, 5]])
+        self.assertEqual(payload['initialDecisions'], [
+            {'groupId': 2, 'keeperIds': [5], 'method': 'web-manual'},
+        ])
+
+    def test_changed_file_cannot_be_moved_after_picking_folder(self):
+        folder = self.root / 'destination'
+        folder.mkdir()
+        def pick(_):
+            self.paths[0].write_bytes(b'replaced while browsing')
+            return folder
+        with mock.patch.object(vd, 'choose_destination_folder', side_effect=pick):
+            with self.assertRaisesRegex(vd.DedupError, 'changed'):
+                self.state.move_to_folder(0)
+        self.assertTrue(self.paths[0].is_file())
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_folder_validation_and_multiple_roots(self):
         other = self.root / 'second'
         other.mkdir()

@@ -3,8 +3,8 @@
 
 The scanner uses FFmpeg/FFprobe and only Python's standard library.  It first
 extracts inexpensive key-frame fingerprints to build an index, then decodes
-fixed-interval frames only for likely pairs.  Decisions are saved separately
-from the scan and no file is changed until ``apply`` is invoked.
+fixed-interval frames only for likely pairs. Scanning and saving decisions
+leave videos untouched. Applying a plan or moving a file changes the library.
 """
 
 from __future__ import annotations
@@ -23,10 +23,10 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -227,14 +227,24 @@ def discover_videos(
             candidates = [root]
         else:
             candidates = []
+            visited: set[tuple[int, int] | Path] = set()
             for current, dirs, files in os.walk(root, followlinks=follow_symlinks):
                 current_path = Path(current)
+                if follow_symlinks:
+                    info = current_path.stat()
+                    identity = (info.st_dev, info.st_ino) if info.st_ino else current_path.resolve()
+                    if identity in visited:
+                        dirs.clear()
+                        continue
+                    visited.add(identity)
+                # Avoid using a nested quarantine as a source of retained copies.
+                dirs[:] = [d for d in dirs if not d.lower().startswith("video-dedup-quarantine-")]
                 relative_depth = len(current_path.relative_to(root).parts)
                 if depth >= 0 and relative_depth >= depth:
                     dirs[:] = []
                 if not follow_symlinks:
                     dirs[:] = [d for d in dirs if not (current_path / d).is_symlink()]
-                candidates.extend(current_path / name for name in files)
+                candidates.extend(current_path / name for name in files if Path(name).suffix.lower() in extensions)
         for path in candidates:
             if path.suffix.lower() not in extensions or (
                 path.is_symlink() and not follow_symlinks
@@ -377,13 +387,6 @@ def regional_frame_sample(frame: bytes, timestamp: float) -> Sample:
         for tile_x in range(REGION_GRID)
     )
     return Sample(base.dhash, base.ahash, base.mean, timestamp, regions)
-
-
-def _raw_frames(
-    command: Sequence[str], timestamps: Sequence[float] | None, interval: float
-) -> list[Sample]:
-    raw = run_checked(command, timeout=3600)
-    return _samples_from_raw(raw, command[-1], timestamps, interval)
 
 
 def _samples_from_raw(
@@ -1264,6 +1267,22 @@ def load_detailed_records(
                 log(f"Detailed fingerprints: {completed:,}/{len(video_ids):,}")
 
 
+def check_output_paths(report: dict, *outputs: Path) -> None:
+    """Check reported paths, including failed inputs, before writing outputs."""
+    destinations = set(outputs)
+    for section in ("files", "failures"):
+        for item in report.get(section) or []:
+            if isinstance(item, dict) and item.get("path") and Path(item["path"]) in destinations:
+                raise DedupError("Choose an output path that does not overwrite a source video.")
+
+
+def check_plan_path(report: dict, plan_path: Path, *reports: Path) -> None:
+    result_path = plan_path.with_name(plan_path.stem + ".result.json")
+    if plan_path in reports or result_path in reports:
+        raise DedupError("Choose different paths for the plan, its result and the scan report.")
+    check_output_paths(report, plan_path, result_path)
+
+
 def scan(args: argparse.Namespace) -> int:
     """Keep each attempt, including failures, separate from the compatibility export."""
     output = Path(args.report).expanduser().resolve()
@@ -1275,26 +1294,25 @@ def scan(args: argparse.Namespace) -> int:
         "export_report": str(output),
     })
     metadata = run_store.read_json(directory / "run.json")
-    scan_args = argparse.Namespace(**vars(args))
-    scan_args.report = str(directory / "report.json")
     try:
-        result = _scan(scan_args)
-        report = run_store.read_json(directory / "report.json")
+        report = _scan(args)
         report.update(run_id=directory.name, run_directory=str(directory))
         run_store.write_json(directory / "report.json", report)
         run_store.write_json(directory / "scan-report.json", report)
         run_store.write_json(output, report)
         metadata.update(status="completed", summary=report["summary"], settings=report["settings"])
-        return result
     except BaseException as exc:
         metadata.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed", error=str(exc))
         raise
     finally:
         metadata["finished_at"] = run_store.timestamp()
         run_store.write_json(directory / "run.json", metadata)
+    log(f"Report written to {output}")
+    print(json.dumps({"ok": True, "report": str(output), **report["summary"]}, indent=2))
+    return 0
 
 
-def _scan(args: argparse.Namespace) -> int:
+def _scan(args: argparse.Namespace) -> dict:
     extensions = {
         item.lower() if item.startswith(".") else f".{item.lower()}"
         for item in args.extensions.split(",")
@@ -1302,8 +1320,12 @@ def _scan(args: argparse.Namespace) -> int:
     paths = discover_videos(args.folders, args.depth, extensions, args.follow_symlinks)
     if not paths:
         raise DedupError("No supported video files found")
+    cache_path = Path(args.cache).expanduser().resolve()
+    output = Path(args.report).expanduser().resolve()
+    if output == cache_path or output in paths or cache_path in paths:
+        raise DedupError("Choose separate paths for the report, cache and input videos.")
     log(f"Discovered {len(paths):,} videos")
-    cache = FingerprintCache(Path(args.cache).expanduser().resolve())
+    cache = FingerprintCache(cache_path)
     started = time.monotonic()
     try:
         videos, failures = load_fast_records(
@@ -1329,12 +1351,7 @@ def _scan(args: argparse.Namespace) -> int:
                 f"No videos are at least {args.min_duration:g} seconds long"
             )
         exact_groups = compute_exact_groups(videos, args.workers, cache, failures)
-        exact_pair_keys = {
-            (group[left], group[right])
-            for group in exact_groups
-            for left in range(len(group))
-            for right in range(left + 1, len(group))
-        }
+        exact_class = {file_id: group[0] for group in exact_groups for file_id in group}
         matches = exact_matches(exact_groups, videos)
         log("Building the perceptual candidate index")
         candidates = build_candidates(
@@ -1344,7 +1361,10 @@ def _scan(args: argparse.Namespace) -> int:
             args.max_token_frequency,
             args.max_candidates_per_video,
         )
-        candidates -= exact_pair_keys
+        candidates = {
+            (left, right) for left, right in candidates
+            if exact_class.get(left, left) != exact_class.get(right, right)
+        }
         log(f"Candidate index narrowed the search to {len(candidates):,} pairs")
         likely = []
         for number, (a_id, b_id) in enumerate(sorted(candidates), 1):
@@ -1427,12 +1447,7 @@ def _scan(args: argparse.Namespace) -> int:
             ),
             "failures": failures,
         }
-        output = Path(args.report).expanduser().resolve()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        run_store.write_json(output, report)
-        log(f"Report written to {output}")
-        print(json.dumps({"ok": True, "report": str(output), **summary}, indent=2))
-        return 0
+        return report
     finally:
         cache.close()
 
@@ -1440,8 +1455,8 @@ def _scan(args: argparse.Namespace) -> int:
 def load_json(path: str) -> tuple[Path, dict]:
     resolved = Path(path).expanduser().resolve()
     try:
-        return resolved, json.loads(resolved.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        return resolved, run_store.read_json(resolved)
+    except (OSError, ValueError) as exc:
         raise DedupError(f"Could not read JSON file {resolved}: {exc}") from exc
 
 
@@ -1572,11 +1587,7 @@ def connected_components(
     return [
         DuplicateGroup(
             members,
-            [
-                match
-                for match_index, match in enumerate(matches)
-                if match_index in groups_by_files[members]
-            ],
+            [matches[index] for index in sorted(groups_by_files[members])],
         )
         for members in ordered_keys
     ]
@@ -1634,10 +1645,37 @@ def duplicate_time_ranges(
     ]
 
 
+class CoverageIndex:
+    """Share exact-copy components and direct matches across keeper queries."""
+
+    def __init__(self, matches: Sequence[dict]):
+        self.direct: dict[int, list[dict]] = defaultdict(list)
+        self.exact: dict[int, set[int]] = {}
+        neighbors: dict[int, set[int]] = defaultdict(set)
+        for match in matches:
+            left, right = int(match["a_id"]), int(match["b_id"])
+            self.direct[left].append(match)
+            self.direct[right].append(match)
+            if match["kind"] == "exact":
+                neighbors[left].add(right)
+                neighbors[right].add(left)
+        for start in neighbors:
+            if start in self.exact:
+                continue
+            component = {start}
+            stack = [start]
+            while stack:
+                current = stack.pop()
+                self.exact[current] = component
+                unseen = neighbors[current] - component
+                component.update(unseen)
+                stack.extend(unseen)
+
+
 def covered_by(
     file_id: int,
     keeper_ids: set[int],
-    matches: Sequence[dict],
+    matches: Sequence[dict] | CoverageIndex,
     files: dict[int, dict],
     interval: float,
 ) -> tuple[float, list[int]]:
@@ -1648,28 +1686,13 @@ def covered_by(
         )
     bins: set[int] = set()
     sources = []
-    exact_adjacency: dict[int, set[int]] = defaultdict(set)
-    for match in matches:
-        if match["kind"] != "exact":
-            continue
-        left, right = int(match["a_id"]), int(match["b_id"])
-        exact_adjacency[left].add(right)
-        exact_adjacency[right].add(left)
-    reachable = {file_id}
-    stack = [file_id]
-    while stack:
-        current = stack.pop()
-        unseen = exact_adjacency.get(current, set()) - reachable
-        reachable.update(unseen)
-        stack.extend(unseen)
-    exact_keepers = (reachable - {file_id}) & keeper_ids
+    index = matches if isinstance(matches, CoverageIndex) else CoverageIndex(matches)
+    exact_keepers = (index.exact.get(file_id, set()) & keeper_ids) - {file_id}
     if exact_keepers:
         return 100.0, sorted(exact_keepers)
-    for match in matches:
-        pair = {int(match["a_id"]), int(match["b_id"])}
-        if file_id not in pair:
-            continue
-        other = next(iter(pair - {file_id}), file_id)
+    for match in index.direct.get(file_id, ()):
+        left = int(match["a_id"])
+        other = int(match["b_id"]) if left == file_id else left
         if other in keeper_ids:
             bins.update(relation_bins(match, file_id, sample_count))
             sources.append(other)
@@ -1722,9 +1745,10 @@ def automatic_removal_order(
         raise ValueError(f"Not an automatic review strategy: {strategy}")
 
     initial_keepers = set(group)
+    relations_by_file = CoverageIndex(matches)
     coverage_by_file = {
         file_id: covered_by(
-            file_id, initial_keepers - {file_id}, matches, files, interval
+            file_id, initial_keepers - {file_id}, relations_by_file, files, interval
         )[0]
         for file_id in group
     }
@@ -1768,7 +1792,7 @@ def automatic_removal_order(
         if len(keepers) <= 1:
             break
         remaining = keepers - {file_id}
-        coverage, _ = covered_by(file_id, remaining, matches, files, interval)
+        coverage, _ = covered_by(file_id, remaining, relations_by_file, files, interval)
         if coverage + 1e-9 >= minimum_coverage:
             keepers.remove(file_id)
             removals.append(file_id)
@@ -1839,7 +1863,7 @@ def print_review_group(
     interval: float,
 ) -> None:
     group = groups[group_number - 1]
-    group_matches = group_matches_for(group, matches)
+    group_matches = CoverageIndex(group_matches_for(group, matches))
     print(f"Set {group_number}/{len(groups)} ({len(group)} files)")
     for display, file_id in enumerate(group, 1):
         item = files[file_id]
@@ -2198,10 +2222,13 @@ def build_review_actions(
             seen_removals.add(file_id)
             removal_order.append(file_id)
 
+    if not removal_order:
+        return []
+    relations_by_file = CoverageIndex(matches)
     actions = []
     for file_id in removal_order:
         coverage, sources = covered_by(
-            file_id, keeper_ids, matches, files, interval
+            file_id, keeper_ids, relations_by_file, files, interval
         )
         if not sources or coverage + 1e-9 < minimum_coverage:
             if verbose:
@@ -2216,6 +2243,13 @@ def build_review_actions(
                 "mtime_ns": files[file_id]["mtime_ns"],
                 "covered_percent": round(coverage, 2),
                 "kept_source_paths": [files[source]["path"] for source in sources],
+                "kept_source_stamps": {
+                    files[source]["path"]: {
+                        "size_bytes": files[source]["size_bytes"],
+                        "mtime_ns": files[source]["mtime_ns"],
+                    }
+                    for source in sources
+                },
             }
         )
         if verbose:
@@ -2223,6 +2257,30 @@ def build_review_actions(
                 f"  Planned removal: {files[file_id]['path']} ({coverage:.1f}% covered)"
             )
     return actions
+
+
+def check_file_stamp(path: Path, expected: dict, label: str = "file") -> None:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode)
+            or info.st_size != int(expected["size_bytes"])
+            or info.st_mtime_ns != int(expected["mtime_ns"])):
+        raise DedupError(f"{label} changed since the report; refusing the operation")
+
+
+def check_permanent_keepers(action: dict, removals: set[Path]) -> None:
+    paths = action.get("kept_source_paths")
+    stamps = action.get("kept_source_stamps")
+    if (not isinstance(paths, list) or not paths or not isinstance(stamps, dict)
+            or set(paths) != stamps.keys()):
+        raise DedupError("Missing retained copy metadata. Review and save the plan again before permanent deletion.")
+    for name in paths:
+        keeper = Path(name)
+        if keeper.resolve() in removals:
+            raise DedupError("A retained copy is also scheduled for removal.")
+        try:
+            check_file_stamp(keeper, stamps[name], "retained copy")
+        except OSError as exc:
+            raise DedupError(f"Cannot verify retained copy: {exc}") from exc
 
 
 def browser_can_play_source(path: Path, codec: object) -> bool:
@@ -2321,6 +2379,10 @@ def exclusive_review_operation(method):
         if not self.operation_lock.acquire(blocking=False):
             raise ValueError("Wait for the active scan or file operation to finish.")
         try:
+            # Existing API clients may omit the revision. The bundled UI always
+            # sends it with decisions and file IDs, which can be reused after a rescan.
+            if kwargs.pop("expected_revision", self.revision) != self.revision:
+                raise ValueError("This review changed. Reload the page before continuing.")
             return method(self, *args, **kwargs)
         finally:
             self.operation_lock.release()
@@ -2347,6 +2409,7 @@ class WebReviewState:
     scan_options: dict = field(default_factory=dict, repr=False)
     runs_root: Path = field(default_factory=lambda: Path("runs"), repr=False)
     run_directory: Path | None = field(default=None, repr=False)
+    revision: str = field(init=False)
     group_matches: dict[int, list[dict]] = field(init=False, repr=False)
     group_payloads: list[dict] = field(init=False, repr=False)
     source_files: dict[int, dict] = field(init=False, repr=False)
@@ -2391,6 +2454,13 @@ class WebReviewState:
             self.audio_configuration_error = str(exc)
 
     def _rebuild_review_data(self) -> None:
+        # Filters can renumber sets. Even an empty keeper list is a real
+        # decision, so keeper membership alone cannot identify the old set.
+        previous = {
+            frozenset(self.groups[number - 1]): decision
+            for number, decision in self.decisions.items()
+            if 1 <= number <= len(self.groups)
+        }
         self.files, duration_matches, self.filtered_short_file_count = filter_short_videos(
             self.source_files, self.source_matches, self.minimum_duration
         )
@@ -2399,25 +2469,26 @@ class WebReviewState:
         )
         self.groups = connected_components(self.files, self.matches)
         self.decisions = {
-            group_number: decision
-            for group_number, decision in self.decisions.items()
-            if 1 <= group_number <= len(self.groups)
-            and decision.keepers.issubset(set(self.groups[group_number - 1]))
+            number: previous[frozenset(group)]
+            for number, group in enumerate(self.groups, 1)
+            if frozenset(group) in previous
         }
         self.group_matches = {
             group_number: group_matches_for(group, self.matches)
             for group_number, group in enumerate(self.groups, 1)
         }
-        self.group_payloads = []
+        revision = run_store.new_id()
+        group_payloads = []
         for group_number, group in enumerate(self.groups, 1):
             group_matches = self.group_matches[group_number]
+            relations_by_file = CoverageIndex(group_matches)
             file_payloads = []
             for file_id in group:
                 item = self.files[file_id]
                 coverage, _ = covered_by(
                     file_id,
                     set(group) - {file_id},
-                    group_matches,
+                    relations_by_file,
                     self.files,
                     self.interval,
                 )
@@ -2437,20 +2508,16 @@ class WebReviewState:
                         "coveredPercent": round(coverage, 2),
                         "duplicateRanges": duplicate_time_ranges(
                             file_id,
-                            group_matches,
+                            relations_by_file.direct.get(file_id, ()),
                             float(item["duration_seconds"]),
                             self.interval,
                             int(item.get("detailed_sample_count") or 0) or None,
                         ),
-                        "videoUrl": (
-                            f"/api/video/{file_id}"
-                            if direct_preview
-                            else f"/api/preview/{file_id}"
-                        ),
+                        "videoUrl": f"/api/{'video' if direct_preview else 'preview'}/{file_id}?revision={revision}",
                         "previewMode": "direct" if direct_preview else "transcoded",
                     }
                 )
-            self.group_payloads.append(
+            group_payloads.append(
                 {
                     "id": group_number,
                     "fileCount": len(group),
@@ -2461,6 +2528,9 @@ class WebReviewState:
                     ),
                 }
             )
+
+        self.group_payloads = group_payloads
+        self.revision = revision
 
     def audio_availability(self) -> dict:
         return {"enabled": self.audio_reviewer is not None,
@@ -2692,6 +2762,7 @@ class WebReviewState:
             raise ValueError("Video file is no longer available.")
         return file_id, item, path
 
+    @exclusive_review_operation
     def open_in_folder(self, raw_file_id: object) -> dict:
         _, _, path = self._active_file(raw_file_id)
         reveal_file_in_folder(path)
@@ -2713,22 +2784,7 @@ class WebReviewState:
         if report_item is None:
             raise DedupError("The video is no longer present in the source report.")
         report_item["path"] = str(destination)
-
-        temporary_file = tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=self.report_path.parent,
-            prefix=f".{self.report_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        )
-        temporary_path = Path(temporary_file.name)
-        try:
-            with temporary_file:
-                json.dump(report, temporary_file, indent=2)
-            os.replace(temporary_path, self.report_path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        run_store.write_json(self.report_path, report)
 
     @exclusive_review_operation
     def move_to_folder(self, raw_file_id: object) -> dict:
@@ -2753,7 +2809,7 @@ class WebReviewState:
                 "destinationPath": str(destination),
                 "session": self.session_payload(),
             }
-        if destination.exists():
+        if os.path.lexists(destination):
             raise ValueError(
                 f'A file named "{source.name}" already exists in the selected folder.'
             )
@@ -2762,6 +2818,7 @@ class WebReviewState:
             _, current_item, current_source = self._active_file(file_id)
             if os.path.normcase(os.path.abspath(current_source)) != source_key:
                 raise ValueError("The video location changed while the folder browser was open.")
+            check_file_stamp(current_source, current_item)
             shutil.move(str(current_source), str(destination))
             original_item = dict(current_item)
             try:
@@ -2805,6 +2862,7 @@ class WebReviewState:
         }
 
     def session_payload(self) -> dict:
+        revision = self.revision
         initial_decisions = []
         for group_number, decision in sorted(self.decisions.items()):
             group = self.groups[group_number - 1]
@@ -2821,6 +2879,7 @@ class WebReviewState:
             file_id for group in self.groups for file_id in group
         }
         return {
+            "revision": revision,
             "reportPath": str(self.report_path),
             "planPath": str(self.plan_path),
             "minimumCoverage": self.minimum_coverage,
@@ -2852,6 +2911,7 @@ class WebReviewState:
             "initialDecisions": initial_decisions,
         }
 
+    @exclusive_review_operation
     def recommend(self, group_ids: Sequence[int], strategy: str) -> list[dict]:
         if strategy not in REVIEW_STRATEGIES[1:]:
             raise ValueError("Unknown review strategy.")
@@ -2967,22 +3027,7 @@ class WebReviewState:
         return plan, actions, unresolved_count
 
     def _write_plan(self, plan: dict) -> None:
-        self.plan_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_file = tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=self.plan_path.parent,
-            prefix=f".{self.plan_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        )
-        temporary_path = Path(temporary_file.name)
-        try:
-            with temporary_file:
-                json.dump(plan, temporary_file, indent=2)
-            os.replace(temporary_path, self.plan_path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        run_store.write_json(self.plan_path, plan)
 
     @serialize_plan_saves
     @exclusive_review_operation
@@ -3087,6 +3132,7 @@ class WebReviewState:
             for group_number in submitted
         }
         _, actions, _ = self._web_plan_payload(submitted)
+        removals = {Path(action["path"]).resolve() for action in actions} if permanent else set()
         path_to_file_id = {
             str(item["path"]): file_id for file_id, item in self.files.items()
         }
@@ -3134,15 +3180,7 @@ class WebReviewState:
                 for action in actions:
                     path = Path(str(action["path"]))
                     try:
-                        stat = path.stat()
-                        if not path.is_file():
-                            raise DedupError("path is no longer a file")
-                        if stat.st_size != int(action["size_bytes"]) or stat.st_mtime_ns != int(
-                            action["mtime_ns"]
-                        ):
-                            raise DedupError(
-                                "file changed since the report; refusing to remove it"
-                            )
+                        check_file_stamp(path, action)
                         ready_actions.append(action)
                     except FileNotFoundError:
                         skipped.append(
@@ -3172,18 +3210,8 @@ class WebReviewState:
                     try:
                         # Recheck at execution time, including the retained copies.
                         if permanent:
-                            # Coverage can include a retained file in an
-                            # unreviewed set, so check the actual covering files.
-                            for keeper_path_value in action["kept_source_paths"]:
-                                keeper_id = path_to_file_id[str(keeper_path_value)]
-                                keeper = self.files[keeper_id]
-                                keeper_path = Path(str(keeper["path"]))
-                                keeper_stat = keeper_path.stat()
-                                if not keeper_path.is_file() or keeper_stat.st_size != int(keeper["size_bytes"]) or keeper_stat.st_mtime_ns != int(keeper["mtime_ns"]):
-                                    raise DedupError("retained copy changed; refusing permanent deletion")
-                        current_stat = path.stat()
-                        if current_stat.st_size != int(action["size_bytes"]) or current_stat.st_mtime_ns != int(action["mtime_ns"]):
-                            raise DedupError("file changed; refusing removal")
+                            check_permanent_keepers(action, removals)
+                        check_file_stamp(path, action)
                         self._apply_progress(message=f"{'Deleting' if permanent else 'Quarantining'} {path.name}")
                         destination = None
                         if permanent:
@@ -3298,7 +3326,7 @@ class WebReviewState:
                 "failures": failures,
                 "completed_sets": sorted(completed_groups),
             }
-            result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            run_store.write_json(result_path, result)
 
         failed_groups = set(requested_by_group) - completed_groups
         return {
@@ -3408,7 +3436,7 @@ def make_web_review_handler(
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(content_length))
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("Cache-Control", "private, no-store")
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
@@ -3559,10 +3587,14 @@ def make_web_review_handler(
                 self._send_json(state.get_apply_status())
             elif path_value == "/api/rescan-status":
                 self._send_json(state.get_rescan_status())
-            elif path_value.startswith("/api/video/"):
-                self._serve_video(path_value)
-            elif path_value.startswith("/api/preview/"):
-                self._serve_compatibility_preview(path_value)
+            elif path_value.startswith(("/api/video/", "/api/preview/")):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                if "revision" in query and query["revision"] != [state.revision]:
+                    self._send_error_json(409, "This review changed. Reload the page before previewing.")
+                elif path_value.startswith("/api/video/"):
+                    self._serve_video(path_value)
+                else:
+                    self._serve_compatibility_preview(path_value)
             else:
                 self._send_error_json(404, "Not found.")
 
@@ -3583,32 +3615,34 @@ def make_web_review_handler(
                 payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
                 if not isinstance(payload, dict):
                     raise ValueError("Request body must be an object.")
+                version = {"expected_revision": payload["revision"]} if "revision" in payload else {}
                 if path_value == "/api/recommendations":
                     result = state.recommend(
                         payload.get("groupIds") or [],
                         str(payload.get("strategy") or ""),
+                        **version,
                     )
                     self._send_json({"ok": True, "decisions": result})
                 elif path_value == "/api/plan":
-                    self._send_json(state.save_plan(payload.get("decisions"), payload.get("name")))
+                    self._send_json(state.save_plan(payload.get("decisions"), payload.get("name"), **version))
                 elif path_value == "/api/plans/load":
                     self._send_json(state.load_saved_plan(payload))
                 elif path_value == "/api/plans/rename":
                     self._send_json(state.rename_saved_plan(payload))
                 elif path_value == "/api/apply-reviewed":
                     if payload.get("permanent") is True:
-                        self._send_json(state.apply_reviewed(payload.get("decisions"), True, payload.get("confirmation", "")))
+                        self._send_json(state.apply_reviewed(payload.get("decisions"), True, payload.get("confirmation", ""), **version))
                     else:
-                        self._send_json(state.apply_reviewed(payload.get("decisions")))
+                        self._send_json(state.apply_reviewed(payload.get("decisions"), **version))
                 elif path_value == "/api/choose-scan-folder":
                     folder = choose_destination_folder(Path(state.roots[0]) if state.roots else Path.home())
                     self._send_json({"path": str(folder) if folder else None})
                 elif path_value == "/api/open-in-folder":
-                    self._send_json(state.open_in_folder(payload.get("fileId")))
+                    self._send_json(state.open_in_folder(payload.get("fileId"), **version))
                 elif path_value == "/api/move-to-folder":
-                    self._send_json(state.move_to_folder(payload.get("fileId")))
+                    self._send_json(state.move_to_folder(payload.get("fileId"), **version))
                 elif path_value == "/api/settings":
-                    self._send_json(state.update_settings(payload))
+                    self._send_json(state.update_settings(payload, **version))
                 elif path_value == "/api/rescan":
                     self._send_json(state.start_rescan(payload), status=202)
                 elif path_value == "/api/audio-review":
@@ -3637,12 +3671,12 @@ def make_web_review_handler(
 
 def web_review(args: argparse.Namespace) -> int:
     report_path, report = load_json(args.report)
+    export_path = report_path
     run_directory = Path(report["run_directory"]) if report.get("run_directory") else None
     if run_directory is not None and (run_directory / "report.json").is_file():
         report_path, report = load_json(str(run_directory / "report.json"))
     files = {int(item["id"]): item for item in report.get("files") or []}
     matches = list(report.get("matches") or [])
-    groups = connected_components(files, matches)
     report_settings = report.get("settings") or {}
     interval = float(report_settings.get("sample_interval_seconds") or 3.0)
     roots = [str(root) for root in report_settings.get("roots") or []]
@@ -3661,6 +3695,7 @@ def web_review(args: argparse.Namespace) -> int:
     plan_path = Path(args.plan).expanduser().resolve()
     if run_directory is not None and args.plan == "video-dedup-plan.json":
         plan_path = run_directory / "review-plan.json"
+    check_plan_path(report, plan_path, report_path, export_path)
     bundle_path = Path(__file__).resolve().parent / "review-ui" / "bundle.html"
     if not bundle_path.is_file():
         raise DedupError(
@@ -3671,14 +3706,14 @@ def web_review(args: argparse.Namespace) -> int:
         plan_path,
         files,
         matches,
-        groups,
+        [],
         interval,
         roots,
         args.minimum_delete_coverage,
         minimum_duration=args.min_duration,
         minimum_duplicate_percent=minimum_duplicate_percent,
         report_minimum_duplicate_percent=report_minimum_duplicate_percent,
-        hash_distance=int(report_settings.get("hash_distance") or 20),
+        hash_distance=int(report_settings.get("hash_distance", 20)),
         minimum_segment=float(report_settings.get("minimum_segment_seconds") or 9.0),
         scan_options=dict(report_settings),
         run_directory=run_directory,
@@ -3705,10 +3740,10 @@ def web_review(args: argparse.Namespace) -> int:
     display_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
     url = f"http://{display_host}:{actual_port}/"
     print(f"Web review is ready: {url}")
-    print(f"Report: {report_path}")
-    print(f"Plan:   {plan_path}")
+    print(f"Report: {state.report_path}")
+    print(f"Plan:   {state.plan_path}")
     print(
-        "The browser can save plans and move reviewed removals into a timestamped quarantine."
+        "Browser apply defaults to quarantine. Permanent deletion requires typing DELETE."
     )
     if not args.no_browser:
         opener = threading.Timer(0.4, webbrowser.open, args=(url,))
@@ -3723,6 +3758,9 @@ def web_review(args: argparse.Namespace) -> int:
 
 def review(args: argparse.Namespace) -> int:
     report_path, report = load_json(args.report)
+    plan_value = args.plan or args.edit_plan or "video-dedup-plan.json"
+    plan_path = Path(plan_value).expanduser().resolve()
+    check_plan_path(report, plan_path, report_path)
     files = {int(item["id"]): item for item in report.get("files") or []}
     matches = report.get("matches") or []
     files, matches, filtered_short_file_count = filter_short_videos(
@@ -3863,10 +3901,7 @@ def review(args: argparse.Namespace) -> int:
         "decisions": _decision_payload(groups, decisions, files),
         "actions": actions,
     }
-    plan_value = args.plan or args.edit_plan or "video-dedup-plan.json"
-    plan_path = Path(plan_value).expanduser().resolve()
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    run_store.write_json(plan_path, plan)
     print(f"Saved a plan with {len(actions)} removal(s) to {plan_path}")
     print(
         f'Nothing has been changed. Review the JSON, then run: python video_dedup.py apply "{plan_path}"'
@@ -3876,10 +3911,20 @@ def review(args: argparse.Namespace) -> int:
 
 def apply_plan(args: argparse.Namespace) -> int:
     plan_path, plan = load_json(args.plan)
-    actions = plan.get("actions") or []
+    actions = plan.get("actions", [])
+    if not isinstance(actions, list) or any(
+        not isinstance(action, dict) or not isinstance(action.get("path"), str)
+        or not action["path"] or any(type(action.get(key)) is not int for key in ("size_bytes", "mtime_ns"))
+        for action in actions
+    ):
+        raise DedupError("Invalid plan actions. Each removal needs a path, size and modification time.")
     if not actions:
-        print("The plan contains no actions.")
+        print(json.dumps({"ok": True, "applied": 0, "skipped": 0, "failed": 0, "quarantine": None, "result": None}))
         return 0
+    removals = {Path(action["path"]).resolve() for action in actions}
+    result_path = plan_path.with_name(plan_path.stem + ".result.json")
+    if plan_path in removals or result_path in removals:
+        raise DedupError("A removal path conflicts with the plan or its result.")
     if args.permanent and not args.yes:
         confirmation = input(
             f"Permanently delete {len(actions)} file(s)? Type DELETE to continue: "
@@ -3893,7 +3938,7 @@ def apply_plan(args: argparse.Namespace) -> int:
             Path(args.quarantine).expanduser().resolve()
             if args.quarantine
             else plan_path.parent
-            / f"video-dedup-quarantine-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            / f"video-dedup-quarantine-{dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
         )
         quarantine.mkdir(parents=True, exist_ok=False)
     applied = []
@@ -3902,12 +3947,10 @@ def apply_plan(args: argparse.Namespace) -> int:
     for index, action in enumerate(actions, 1):
         path = Path(action["path"])
         try:
-            stat = path.stat()
-            if stat.st_size != int(action["size_bytes"]) or stat.st_mtime_ns != int(
-                action["mtime_ns"]
-            ):
-                raise DedupError("file changed since the report; refusing to remove it")
+            check_file_stamp(path, action)
             if args.permanent:
+                check_permanent_keepers(action, removals)
+                check_file_stamp(path, action)
                 path.unlink()
                 destination = None
             else:
@@ -3925,7 +3968,6 @@ def apply_plan(args: argparse.Namespace) -> int:
                 skipped.append({"path": str(path), "reason": "file no longer exists"})
                 continue
             failures.append({"path": str(path), "error": str(exc)})
-    result_path = plan_path.with_name(plan_path.stem + ".result.json")
     result = {
         "applied_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "permanent": args.permanent,
@@ -3934,7 +3976,7 @@ def apply_plan(args: argparse.Namespace) -> int:
         "skipped": skipped,
         "failures": failures,
     }
-    result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    run_store.write_json(result_path, result)
     print(
         json.dumps(
             {
@@ -4206,6 +4248,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if any(isinstance(value, float) and not math.isfinite(value) for value in vars(args).values()):
+        parser.error("Numeric settings must be finite.")
     if (
         getattr(args, "sample_interval", 1.0) <= 0
         or getattr(args, "min_segment", 1.0) <= 0

@@ -1,14 +1,14 @@
 const assert = require('node:assert/strict')
 const path = require('node:path')
 const fs = require('node:fs')
-const { chromium } = require('playwright')
+const launchBrowser = require('./launch-browser.cjs')
 
 async function main() {
-  const url = process.argv[2]
+  const url = process.argv[process.argv[2] === '--' ? 3 : 2]
   if (!url) throw new Error('Usage: node scripts/history-smoke.cjs URL (use an isolated fixture server)')
   const output = path.resolve('.tmp-history-browser')
   fs.mkdirSync(output, { recursive: true })
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROME_PATH || (process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' : undefined) })
+  const browser = await launchBrowser()
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
@@ -27,7 +27,7 @@ async function main() {
     await page.getByLabel('New plan name').fill('保留 final review')
     await page.getByRole('button', { name: 'Save name', exact: true }).click()
     await page.getByRole('heading', { name: '保留 final review', exact: true }).waitFor()
-    await page.getByText(/1 reviewed sets/).waitFor()
+    await page.getByText(/1 reviewed set$/).waitFor()
     await page.screenshot({ path: path.join(output, 'plans-desktop.png') })
     await page.setViewportSize({ width: 390, height: 844 })
     const dialog = page.getByRole('dialog', { name: 'Saved plans' })

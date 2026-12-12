@@ -1,7 +1,8 @@
 # Dedup performance research
 
 Research date: October 5, 2026 (America/New_York). Code inspected: `ddde4cd`.
-This is a research recommendation; the production scan code is unchanged.
+These recommendations describe that revision. Rebenchmark the current code
+before using these figures to choose a rewrite or a performance target.
 
 ## Recommendation
 
@@ -14,7 +15,7 @@ cache, reporting, and file-safety behavior.
 
 ## Evidence from this checkout
 
-The latest completed local report contains 5,513 discovered files, 4,715 scanned
+The report examined on October 5 contained 5,513 discovered files, 4,715 scanned
 files, 183,489 candidate pairs, 145,508 pairs selected for detailed verification,
 and 100,612 duplicate pairs. Elapsed time was 37,901.97 seconds (10 h 31 m 42 s).
 It used 8 workers, a 6-second sample interval, a 12-second minimum segment, and
@@ -29,7 +30,7 @@ The report contains only total elapsed time. It cannot tell us how much of those
 The `verified_pairs` counter is the size of the likely-pair list; individual
 pairs can still be skipped when detailed extraction fails.
 
-Current stage behavior:
+The stages at the inspected revision were as follows.
 
 | Stage | Implementation | Main opportunity |
 |---|---|---|
@@ -88,11 +89,9 @@ profiling. Its cumulative times identify call paths, not additive stage timings:
 This favors moving the comparison loop and its data structures together; merely
 replacing Python's already-native integer popcount is unlikely to be sufficient.
 
-Local reproduction artifacts, intentionally ignored by Git:
-`.tmp-performance/benchmark.py` and `.tmp-performance/results.json`.
-Run `python .tmp-performance/benchmark.py` from the repository root. It requires
-the current local report and matching cache, so later library changes can change
-its selected workload and results.
+The original local experiment used `.tmp-performance/benchmark.py` and
+`.tmp-performance/results.json`. Those artifacts were intentionally excluded
+from Git. Its workload depended on the report and cache available at the time.
 
 ## Ranked next steps
 

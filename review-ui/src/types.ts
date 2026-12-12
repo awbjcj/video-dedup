@@ -34,6 +34,7 @@ export type Decision = {
 }
 
 export type SessionPayload = {
+  revision: string
   reportPath: string
   planPath: string
   minimumCoverage: number
@@ -94,6 +95,7 @@ export type ApplyReviewedResult = {
   appliedSetCount: number
   failedSetCount: number
   appliedFileCount: number
+  skippedFileCount: number
   failedFileCount: number
   reclaimBytes: number
   failures: ApplyFailure[]

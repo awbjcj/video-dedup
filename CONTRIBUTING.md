@@ -1,8 +1,9 @@
 # Contributing to Video Dedup
 
-Thanks for considering a contribution. Video Dedup is built around a simple
-safety boundary: scanning analyzes files, review records a decision, and only
-apply can change the library. Preserve that boundary in every contribution.
+Scanning and saving decisions must leave source videos unchanged. Applying a
+plan moves files to quarantine by default. Permanent deletion requires an
+explicit choice. The browser also has a separate **Move** action that changes
+the selected file's location immediately. Preserve these boundaries.
 
 ## Before you start
 
@@ -25,12 +26,10 @@ python -m unittest discover -s tests -v
 ~~~
 
 The React review interface lives in review-ui. Install its locked development
-dependencies only when working on that interface:
+dependencies when working on that interface. The checks below use Node 24 and pnpm.
 
 ~~~powershell
 pnpm -C review-ui install --frozen-lockfile
-pnpm -C review-ui build
-pnpm -C review-ui lint
 ~~~
 
 ## Required validation
@@ -39,7 +38,7 @@ Run the checks that cover the files you changed:
 
 ~~~powershell
 python -m unittest discover -s tests -v
-pnpm -C review-ui build
+pnpm -C review-ui test:unit
 pnpm -C review-ui lint
 git diff --check
 ~~~
@@ -50,19 +49,19 @@ If you modify review-ui source, also regenerate the checked-in bundle:
 pnpm -C review-ui bundle
 ~~~
 
-Video Dedup serves review-ui/bundle.html directly. A UI source change without
-its updated bundle is incomplete. For end-to-end UI work, run a web-review
-server and then:
+The bundle command runs the type check and production build. Video Dedup serves
+`review-ui/bundle.html` directly. Commit it with UI changes. Run the browser
+checks from the repository root using Chrome or Playwright Chromium.
 
 ~~~powershell
-pnpm -C review-ui test:browser -- http://127.0.0.1:8765/ .\.tmp-browser-output
+python tests/browser_smoke.py
 ~~~
 
 ## Tests and fixtures
 
-Keep test media synthetic and small. The existing end-to-end tests create
-temporary clips with FFmpeg; follow that pattern instead of committing real
-footage. Add a regression test whenever a change affects duplicate matching,
+The browser checks create temporary clips and local servers, exercise both
+removal modes on fixtures, and mock audio requests. Use synthetic media and
+temporary ledgers for tests. Add a regression test whenever a change affects duplicate matching,
 plan persistence, path validation, or the scan/review/apply safety contract.
 
 ## Pull requests

@@ -31,6 +31,7 @@ export function fetchSession(): Promise<SessionPayload> {
 }
 
 export async function fetchRecommendations(
+  revision: string,
   groupIds: number[],
   strategy: Strategy,
 ): Promise<Decision[]> {
@@ -38,16 +39,16 @@ export async function fetchRecommendations(
     '/api/recommendations',
     {
       method: 'POST',
-      body: JSON.stringify({ groupIds, strategy }),
+      body: JSON.stringify({ revision, groupIds, strategy }),
     },
   )
   return payload.decisions
 }
 
-export function savePlan(decisions: Decision[], name?: string): Promise<SaveResult> {
+export function savePlan(revision: string, decisions: Decision[], name?: string): Promise<SaveResult> {
   return requestJson<SaveResult>('/api/plan', {
     method: 'POST',
-    body: JSON.stringify({ decisions, name }),
+    body: JSON.stringify({ revision, decisions, name }),
   })
 }
 
@@ -75,33 +76,33 @@ export function renameSavedPlan(plan: SavedPlan, name: string): Promise<{ ok: tr
   return requestJson('/api/plans/rename', { method: 'POST', body: JSON.stringify({ id: plan.id, runId: plan.runId, name }) })
 }
 
-export function applyReviewed(decisions: Decision[], permanent = false, confirmation = ''): Promise<ApplyReviewedResult> {
+export function applyReviewed(revision: string, decisions: Decision[], permanent = false, confirmation = ''): Promise<ApplyReviewedResult> {
   return requestJson<ApplyReviewedResult>('/api/apply-reviewed', {
     method: 'POST',
-    body: JSON.stringify({ decisions, permanent, confirmation }),
+    body: JSON.stringify({ revision, decisions, permanent, confirmation }),
   })
 }
 
-export function openInFolder(fileId: number): Promise<OpenInFolderResult> {
+export function openInFolder(revision: string, fileId: number): Promise<OpenInFolderResult> {
   return requestJson<OpenInFolderResult>('/api/open-in-folder', {
     method: 'POST',
-    body: JSON.stringify({ fileId }),
+    body: JSON.stringify({ revision, fileId }),
   })
 }
 
-export function moveToFolder(fileId: number): Promise<MoveToFolderResult> {
+export function moveToFolder(revision: string, fileId: number): Promise<MoveToFolderResult> {
   return requestJson<MoveToFolderResult>('/api/move-to-folder', {
     method: 'POST',
-    body: JSON.stringify({ fileId }),
+    body: JSON.stringify({ revision, fileId }),
   })
 }
 
 type EditableSettings = Omit<DetectionSettings, 'rescanAvailable' | 'reportMinimumDuplicatePercent'>
 
-export function updateSettings(settings: EditableSettings): Promise<SessionPayload> {
+export function updateSettings(revision: string, settings: EditableSettings): Promise<SessionPayload> {
   return requestJson<SessionPayload>('/api/settings', {
     method: 'POST',
-    body: JSON.stringify(settings),
+    body: JSON.stringify({ ...settings, revision }),
   })
 }
 

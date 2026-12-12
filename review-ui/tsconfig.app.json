@@ -32,7 +32,6 @@
     "src"
   ],
   "exclude": [
-    "src/components/ui/calendar.tsx",
     "src/**/*.test.ts"
   ]
 }

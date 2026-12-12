@@ -1,18 +1,15 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
-const { chromium } = require('playwright')
+const launchBrowser = require('./launch-browser.cjs')
 
 async function main() {
-  const url = process.argv[2]
-  const outputDirectory = process.argv[3] || path.join(process.cwd(), '.tmp-browser-output')
+  const [url, outputPath] = process.argv.slice(process.argv[2] === '--' ? 3 : 2)
+  const outputDirectory = outputPath || path.join(process.cwd(), '.tmp-browser-output')
   if (!url) throw new Error('Usage: node scripts/browser-smoke.cjs URL [OUTPUT_DIRECTORY]')
   fs.mkdirSync(outputDirectory, { recursive: true })
 
-  const executablePath =
-    process.env.PLAYWRIGHT_CHROME_PATH ||
-    (process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' : undefined)
-  const browser = await chromium.launch({ headless: true, executablePath })
+  const browser = await launchBrowser()
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
   const consoleProblems = []
   const failedResponses = []
